@@ -1,0 +1,25 @@
+# Build & vendored third-party dependencies
+build/
+third_party/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+dist/
+
+# Never commit copyrighted ROMs, NVRAM, or savestates
+*.zip
+*.rom
+*.bin
+*.sta
+*.pgm2snap
+*.nv
+*.nvram
+
+# Local editor / backup files
+*.bak
+*.bak_*
+.DS_Store
