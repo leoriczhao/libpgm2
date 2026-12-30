@@ -202,8 +202,12 @@ void Orleg2Bridge::evict_slot(const std::string& slot) {
     cache_->evict(slot);
 }
 
-Orleg2Bridge::Orleg2Bridge(std::shared_ptr<RomSet> roms, std::shared_ptr<SnapshotCache> cache)
-    : roms_(std::move(roms)), machine_(roms_), cache_(std::move(cache)) {}
+Orleg2Bridge::Orleg2Bridge(
+    std::shared_ptr<RomSet> roms,
+    std::shared_ptr<SnapshotCache> cache,
+    bool create_own_runtime
+)
+    : roms_(std::move(roms)), machine_(roms_, create_own_runtime), cache_(std::move(cache)) {}
 
 void Orleg2Bridge::set_vision_enabled(bool enabled) {
     if (enabled) {
@@ -679,17 +683,21 @@ uint8_t Orleg2Bridge::find_guard_dir(uint8_t fallback_fwd) const {
     return fallback_fwd;
 }
 
-void Orleg2Bridge::apply_and_step_frame(uint8_t next_mask, bool next_start1) {
+void Orleg2Bridge::apply_and_step_frame(uint8_t next_mask, bool next_start1, Pgm2JitRuntime* runtime) {
     // Match MAME 0.264 frame_notifier + ioport_field::set_value() 1-frame input latch latency.
     update_proj_velocity_tracker();
     machine_.set_p1_input(latched_p1_mask_, latched_start1_, false);
     latched_p1_mask_ = next_mask;
     latched_start1_ = next_start1;
-    machine_.step_frame();
+    if (runtime) {
+        machine_.step_frame(*runtime);
+    } else {
+        machine_.step_frame();
+    }
     ++emu_frame_;
 }
 
-void Orleg2Bridge::step_one_frame_action(uint8_t act_id, int sub_idx) {
+void Orleg2Bridge::step_one_frame_action(uint8_t act_id, int sub_idx, Pgm2JitRuntime* runtime) {
     const uint16_t st = ram_u16(kRamState);
     const uint32_t tick = ram_u32(kRamTick);
     const bool active = (st == 1u || st == 2u) && tick > 0u;
@@ -701,7 +709,7 @@ void Orleg2Bridge::step_one_frame_action(uint8_t act_id, int sub_idx) {
         seamless_hold_rem_ = 0;
         ++cutscene_f_;
         const bool pulse = (cutscene_f_ % 24u) < 3u;
-        apply_and_step_frame(pulse ? kBtnA : 0u, pulse);
+        apply_and_step_frame(pulse ? kBtnA : 0u, pulse, runtime);
         return;
     }
     cutscene_f_ = 0u;
@@ -811,7 +819,7 @@ void Orleg2Bridge::step_one_frame_action(uint8_t act_id, int sub_idx) {
             if (step == nullptr) {
                 runner_.reset();
             } else {
-                apply_and_step_frame(step->mask, false);
+                apply_and_step_frame(step->mask, false, runtime);
                 return;
             }
         }
@@ -841,7 +849,7 @@ void Orleg2Bridge::step_one_frame_action(uint8_t act_id, int sub_idx) {
                 seamless_mode_ = 0u;
                 seamless_phase_ = 0;
             }
-            apply_and_step_frame(mask, false);
+            apply_and_step_frame(mask, false, runtime);
             return;
         } else {
             const uint8_t s_dir = (seamless_mode_ == 36u) ? kBtnRight : kBtnLeft;
@@ -869,7 +877,7 @@ void Orleg2Bridge::step_one_frame_action(uint8_t act_id, int sub_idx) {
                 seamless_mode_ = 0u;
                 seamless_phase_ = 0;
             }
-            apply_and_step_frame(mask, false);
+            apply_and_step_frame(mask, false, runtime);
             return;
         }
     }
@@ -896,10 +904,10 @@ void Orleg2Bridge::step_one_frame_action(uint8_t act_id, int sub_idx) {
     } else if (act_id == 39u) {
         mask = (sub_idx == 4) ? kBtnA : 0;
     }
-    apply_and_step_frame(mask, false);
+    apply_and_step_frame(mask, false, runtime);
 }
 
-void Orleg2Bridge::step_one_frame_raw(uint8_t bitmask) {
+void Orleg2Bridge::step_one_frame_raw(uint8_t bitmask, Pgm2JitRuntime* runtime) {
     seamless_mode_ = 0u;
     seamless_phase_ = 0;
     seamless_hold_rem_ = 0;
@@ -910,11 +918,11 @@ void Orleg2Bridge::step_one_frame_raw(uint8_t bitmask) {
         runner_.reset();
         ++cutscene_f_;
         const bool pulse = (cutscene_f_ % 24u) < 3u;
-        apply_and_step_frame(pulse ? kBtnA : 0u, pulse);
+        apply_and_step_frame(pulse ? kBtnA : 0u, pulse, runtime);
         return;
     }
     cutscene_f_ = 0u;
-    apply_and_step_frame(bitmask, false);
+    apply_and_step_frame(bitmask, false, runtime);
 }
 
 void Orleg2Bridge::pack_obs(uint8_t out_obs[kObsPacketBytes]) const {
@@ -1237,7 +1245,12 @@ void Orleg2Bridge::pack_obs(uint8_t out_obs[kObsPacketBytes]) const {
     }
 }
 
-void Orleg2Bridge::load_state(const std::string& slot, int warmup_frames, uint8_t out_obs[kObsPacketBytes]) {
+void Orleg2Bridge::load_state(
+    const std::string& slot,
+    int warmup_frames,
+    uint8_t out_obs[kObsPacketBytes],
+    Pgm2JitRuntime* runtime
+) {
     auto snap = cache_->get_or_load(slot);
     runner_.reset();
     cutscene_f_ = 0u;
@@ -1265,7 +1278,11 @@ void Orleg2Bridge::load_state(const std::string& slot, int warmup_frames, uint8_
             }
         }
         machine_.set_p1_input(0u, false, false);
-        machine_.step_frame();
+        if (runtime) {
+            machine_.step_frame(*runtime);
+        } else {
+            machine_.step_frame();
+        }
         ++emu_frame_;
     }
     pack_obs(out_obs);
@@ -1278,7 +1295,12 @@ void Orleg2Bridge::save_state(const std::string& slot, bool persist_to_disk, uin
     pack_obs(out_obs);
 }
 
-void Orleg2Bridge::step(uint8_t action_id, int repeat_frames, uint8_t out_obs[kObsPacketBytes]) {
+void Orleg2Bridge::step(
+    uint8_t action_id,
+    int repeat_frames,
+    uint8_t out_obs[kObsPacketBytes],
+    Pgm2JitRuntime* runtime
+) {
     const int rep = std::max(1, repeat_frames);
     for (int sub_idx = 1; sub_idx <= rep; ++sub_idx) {
         if (vision_enabled_) {
@@ -1289,12 +1311,18 @@ void Orleg2Bridge::step(uint8_t action_id, int repeat_frames, uint8_t out_obs[kO
                 latch_sprite_next();
             }
         }
-        step_one_frame_action(action_id, sub_idx);
+        step_one_frame_action(action_id, sub_idx, runtime);
     }
     pack_obs(out_obs);
 }
 
-void Orleg2Bridge::step_raw(uint8_t bitmask, int repeat_frames, bool cancel_macro, uint8_t out_obs[kObsPacketBytes]) {
+void Orleg2Bridge::step_raw(
+    uint8_t bitmask,
+    int repeat_frames,
+    bool cancel_macro,
+    uint8_t out_obs[kObsPacketBytes],
+    Pgm2JitRuntime* runtime
+) {
     if (cancel_macro) {
         runner_.reset();
     }
@@ -1308,7 +1336,7 @@ void Orleg2Bridge::step_raw(uint8_t bitmask, int repeat_frames, bool cancel_macr
                 latch_sprite_next();
             }
         }
-        step_one_frame_raw(bitmask);
+        step_one_frame_raw(bitmask, runtime);
     }
     pack_obs(out_obs);
 }

@@ -44,13 +44,33 @@ private:
 // Native C++ RL bridge, macro runner, and RAM observation packer for orleg2_104cn.
 class Orleg2Bridge {
 public:
-    Orleg2Bridge(std::shared_ptr<RomSet> roms, std::shared_ptr<SnapshotCache> cache);
+    Orleg2Bridge(
+        std::shared_ptr<RomSet> roms,
+        std::shared_ptr<SnapshotCache> cache,
+        bool create_own_runtime = true
+    );
 
-    void load_state(const std::string& slot, int warmup_frames, uint8_t out_obs[kObsPacketBytes]);
+    void load_state(
+        const std::string& slot,
+        int warmup_frames,
+        uint8_t out_obs[kObsPacketBytes],
+        Pgm2JitRuntime* runtime = nullptr
+    );
     void save_state(const std::string& slot, bool persist_to_disk, uint8_t out_obs[kObsPacketBytes]);
     void evict_slot(const std::string& slot);
-    void step(uint8_t action_id, int repeat_frames, uint8_t out_obs[kObsPacketBytes]);
-    void step_raw(uint8_t bitmask, int repeat_frames, bool cancel_macro, uint8_t out_obs[kObsPacketBytes]);
+    void step(
+        uint8_t action_id,
+        int repeat_frames,
+        uint8_t out_obs[kObsPacketBytes],
+        Pgm2JitRuntime* runtime = nullptr
+    );
+    void step_raw(
+        uint8_t bitmask,
+        int repeat_frames,
+        bool cancel_macro,
+        uint8_t out_obs[kObsPacketBytes],
+        Pgm2JitRuntime* runtime = nullptr
+    );
     void set_hp_mp(int hp, int mp_orbs_plus_1, uint8_t out_obs[kObsPacketBytes]);
     void pack_obs(uint8_t out_obs[kObsPacketBytes]) const;
 
@@ -96,9 +116,9 @@ private:
         uint16_t p1_act_state = 0
     );
 
-    void step_one_frame_action(uint8_t act_id, int sub_idx);
-    void step_one_frame_raw(uint8_t bitmask);
-    void apply_and_step_frame(uint8_t next_mask, bool next_start1);
+    void step_one_frame_action(uint8_t act_id, int sub_idx, Pgm2JitRuntime* runtime);
+    void step_one_frame_raw(uint8_t bitmask, Pgm2JitRuntime* runtime);
+    void apply_and_step_frame(uint8_t next_mask, bool next_start1, Pgm2JitRuntime* runtime);
     uint8_t find_guard_dir(uint8_t fallback_fwd) const;
     void reset_proj_velocity_tracker();
     void update_proj_velocity_tracker();

@@ -5,54 +5,70 @@
 
 namespace pgm2 {
 
-Arm946CP15::Arm946CP15(Arm946TcmState& state) : s_(state) {}
+Arm946CP15::Arm946CP15(Arm946TcmState& state) : s_(&state) {}
 
-void Arm946CP15::reset() {
-    s_.itcm.fill(0);
-    s_.dtcm.fill(0);
-    s_.cp15_control = 0x78u;
-    s_.cp15_itcm_reg = 0;
-    s_.cp15_dtcm_reg = 0;
-    refresh_tcm();
-}
-
-void Arm946CP15::refresh_dtcm() {
-    if ((s_.cp15_control & (1u << 16)) != 0u) {
-        s_.cp15_dtcm_base = s_.cp15_dtcm_reg & ~0xFFFu;
-        s_.cp15_dtcm_size = 512u << ((s_.cp15_dtcm_reg & 0x3Fu) >> 1);
-        s_.cp15_dtcm_end = s_.cp15_dtcm_base + s_.cp15_dtcm_size;
+void Arm946CP15::refresh_dtcm(Arm946TcmState& state) {
+    if ((state.cp15_control & (1u << 16)) != 0u) {
+        state.cp15_dtcm_base = state.cp15_dtcm_reg & ~0xFFFu;
+        state.cp15_dtcm_size = 512u << ((state.cp15_dtcm_reg & 0x3Fu) >> 1);
+        state.cp15_dtcm_end = state.cp15_dtcm_base + state.cp15_dtcm_size;
     } else {
-        s_.cp15_dtcm_base = 0xFFFFFFFFu;
-        s_.cp15_dtcm_size = 0;
-        s_.cp15_dtcm_end = 0;
+        state.cp15_dtcm_base = 0xFFFFFFFFu;
+        state.cp15_dtcm_size = 0;
+        state.cp15_dtcm_end = 0;
     }
 }
 
-void Arm946CP15::refresh_itcm() {
-    if ((s_.cp15_control & (1u << 18)) != 0u) {
-        s_.cp15_itcm_base = 0u;
-        s_.cp15_itcm_size = 512u << ((s_.cp15_itcm_reg & 0x3Fu) >> 1);
-        s_.cp15_itcm_end = s_.cp15_itcm_base + s_.cp15_itcm_size;
+void Arm946CP15::refresh_itcm(Arm946TcmState& state) {
+    if ((state.cp15_control & (1u << 18)) != 0u) {
+        state.cp15_itcm_base = 0u;
+        state.cp15_itcm_size = 512u << ((state.cp15_itcm_reg & 0x3Fu) >> 1);
+        state.cp15_itcm_end = state.cp15_itcm_base + state.cp15_itcm_size;
     } else {
-        s_.cp15_itcm_base = 0xFFFFFFFFu;
-        s_.cp15_itcm_size = 0;
-        s_.cp15_itcm_end = 0;
+        state.cp15_itcm_base = 0xFFFFFFFFu;
+        state.cp15_itcm_size = 0;
+        state.cp15_itcm_end = 0;
+    }
+}
+
+void Arm946CP15::refresh_tcm(Arm946TcmState& state) {
+    refresh_dtcm(state);
+    refresh_itcm(state);
+}
+
+void Arm946CP15::reset_state(Arm946TcmState& state) {
+    state.itcm.fill(0);
+    state.dtcm.fill(0);
+    state.cp15_control = 0x78u;
+    state.cp15_itcm_reg = 0;
+    state.cp15_dtcm_reg = 0;
+    refresh_tcm(state);
+}
+
+void Arm946CP15::reset() {
+    if (s_) {
+        reset_state(*s_);
     }
 }
 
 void Arm946CP15::refresh_tcm() {
-    refresh_dtcm();
-    refresh_itcm();
+    if (s_) {
+        refresh_tcm(*s_);
+    }
 }
 
 std::uint64_t Arm946CP15::write_control_cb(void* arg, std::uint32_t value, std::uint32_t) {
     auto* self = static_cast<Arm946CP15*>(arg);
-    const uint32_t prev_itcm = self->s_.cp15_itcm_base;
-    const uint32_t prev_itcm_end = self->s_.cp15_itcm_end;
-    self->s_.cp15_control = value;
-    self->refresh_dtcm();
-    self->refresh_itcm();
-    if ((prev_itcm != self->s_.cp15_itcm_base || prev_itcm_end != self->s_.cp15_itcm_end) &&
+    auto& st = *self->s_;
+    const uint32_t prev_itcm = st.cp15_itcm_base;
+    const uint32_t prev_itcm_end = st.cp15_itcm_end;
+    const uint32_t prev_dtcm = st.cp15_dtcm_base;
+    const uint32_t prev_dtcm_end = st.cp15_dtcm_end;
+    st.cp15_control = value;
+    refresh_dtcm(st);
+    refresh_itcm(st);
+    if ((prev_itcm != st.cp15_itcm_base || prev_itcm_end != st.cp15_itcm_end ||
+         prev_dtcm != st.cp15_dtcm_base || prev_dtcm_end != st.cp15_dtcm_end) &&
         self->invalidate_cb_) {
         self->invalidate_cb_();
     }
@@ -61,15 +77,22 @@ std::uint64_t Arm946CP15::write_control_cb(void* arg, std::uint32_t value, std::
 
 std::uint64_t Arm946CP15::write_dtcm_cb(void* arg, std::uint32_t value, std::uint32_t) {
     auto* self = static_cast<Arm946CP15*>(arg);
-    self->s_.cp15_dtcm_reg = value;
-    self->refresh_dtcm();
+    auto& st = *self->s_;
+    const uint32_t prev_base = st.cp15_dtcm_base;
+    const uint32_t prev_end = st.cp15_dtcm_end;
+    st.cp15_dtcm_reg = value;
+    refresh_dtcm(st);
+    if ((prev_base != st.cp15_dtcm_base || prev_end != st.cp15_dtcm_end) && self->invalidate_cb_) {
+        self->invalidate_cb_();
+    }
     return 0;
 }
 
 std::uint64_t Arm946CP15::write_itcm_cb(void* arg, std::uint32_t value, std::uint32_t) {
     auto* self = static_cast<Arm946CP15*>(arg);
-    self->s_.cp15_itcm_reg = value;
-    self->refresh_itcm();
+    auto& st = *self->s_;
+    st.cp15_itcm_reg = value;
+    refresh_itcm(st);
     if (self->invalidate_cb_) {
         self->invalidate_cb_();
     }
@@ -86,6 +109,18 @@ std::uint64_t Arm946CP15::write_cache_cb(void* arg, std::uint32_t, std::uint32_t
 
 std::uint64_t Arm946CP15::write_noop_cb(void*, std::uint32_t, std::uint32_t) {
     return 0;
+}
+
+std::uint64_t Arm946CP15::read_control_cb(void* arg, std::uint32_t, std::uint32_t) {
+    return static_cast<Arm946CP15*>(arg)->s_->cp15_control;
+}
+
+std::uint64_t Arm946CP15::read_dtcm_cb(void* arg, std::uint32_t, std::uint32_t) {
+    return static_cast<Arm946CP15*>(arg)->s_->cp15_dtcm_reg;
+}
+
+std::uint64_t Arm946CP15::read_itcm_cb(void* arg, std::uint32_t, std::uint32_t) {
+    return static_cast<Arm946CP15*>(arg)->s_->cp15_itcm_reg;
 }
 
 std::uint64_t Arm946CP15::read_zero_cb(void*, std::uint32_t, std::uint32_t) {
@@ -157,11 +192,11 @@ Dynarmic::A32::Coprocessor::CallbackOrAccessOneWord Arm946CP15::CompileGetOneWor
             if (opc2 == 2) return &tcm_size_;
             return Callback{&Arm946CP15::read_zero_cb, nullptr};
         case CoprocReg::C1:
-            return &s_.cp15_control;
+            return Callback{&Arm946CP15::read_control_cb, this};
         case CoprocReg::C9:
             if (CRm == CoprocReg::C1) {
-                if (opc2 == 0) return &s_.cp15_dtcm_reg;
-                if (opc2 == 1) return &s_.cp15_itcm_reg;
+                if (opc2 == 0) return Callback{&Arm946CP15::read_dtcm_cb, this};
+                if (opc2 == 1) return Callback{&Arm946CP15::read_itcm_cb, this};
             }
             return Callback{&Arm946CP15::read_zero_cb, nullptr};
         default:

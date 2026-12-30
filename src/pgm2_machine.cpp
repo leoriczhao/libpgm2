@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <stdexcept>
 
 #include <dynarmic/frontend/A32/a32_ir_emitter.h>
 #include <dynarmic/frontend/A32/a32_types.h>
@@ -139,23 +140,44 @@ inline uint32_t eval_shift(
     }
 }
 
+using PageTableArray = std::array<std::uint8_t*, Dynarmic::A32::UserConfig::NUM_PAGE_TABLE_ENTRIES>;
+
+// Fill absolute-offset page table entries: Dynarmic indexes page_table[vaddr >> 12] + vaddr.
+// Use uintptr_t arithmetic so host_ptr - guest_base avoids pointer-subtraction UB.
+inline void map_abs_range(PageTableArray& pt, uint32_t guest_base, uint8_t* host_ptr, uint32_t size) {
+    const std::uintptr_t biased = reinterpret_cast<std::uintptr_t>(host_ptr) - static_cast<std::uintptr_t>(guest_base);
+    auto* const entry = reinterpret_cast<std::uint8_t*>(biased);
+    std::fill_n(pt.data() + (guest_base >> 12), size >> 12, entry);
+}
+
+inline void clear_page_range(PageTableArray& pt, uint32_t guest_base, uint32_t size) {
+    std::fill_n(pt.data() + (guest_base >> 12), size >> 12, nullptr);
+}
+
 }  // namespace
 
-class Pgm2Machine::Callbacks final : public Dynarmic::A32::UserCallbacks {
+class Pgm2JitRuntime::Callbacks final : public Dynarmic::A32::UserCallbacks {
 public:
-    explicit Callbacks(Pgm2Machine& owner) : owner_(owner) {}
+    explicit Callbacks(Pgm2JitRuntime& rt) : rt_(rt) {}
 
     std::optional<std::uint32_t> MemoryReadCode(Dynarmic::A32::VAddr vaddr) override {
+        auto* m = rt_.active_;
         if (vaddr >= 0x20000000u && vaddr <= 0x2007FFFFu) {
-            owner_.mainram_code_pages_[(vaddr - 0x20000000u) >> 12] = true;
+            const uint32_t page = (vaddr - 0x20000000u) >> 12;
+            if (!rt_.jit_mainram_code_pages_[page]) {
+                rt_.jit_mainram_code_pages_[page] = true;
+                rt_.jit_has_mainram_code_ = true;
+                (*rt_.page_table_)[(0x20000000u >> 12) + page] = nullptr;
+            }
         }
-        return owner_.bus_.read_code32(vaddr);
+        return m->bus_.read_code32(vaddr);
     }
 
     bool PreCodeReadHook(bool is_thumb, Dynarmic::A32::VAddr pc, Dynarmic::A32::IREmitter& ir) override {
+        auto* m = rt_.active_;
         if (is_thumb) {
             // orleg2_104cn VBlank idle wait instruction: 0x1002FAEC: 6800 (ldr r0, [r0], r0=0x20020114)
-            if (pc == 0x1002FAECu && owner_.bus_.read16(pc) == 0x6800u) {
+            if (pc == 0x1002FAECu && m->bus_.read16(pc) == 0x6800u) {
                 ir.BranchWritePC(ir.Imm32(pc));
                 ir.CallSupervisor(ir.Imm32(kSpeedupTrapSvc));
                 ir.SetTerm(Dynarmic::IR::Term::CheckHalt{Dynarmic::IR::Term::ReturnToDispatch{}});
@@ -163,7 +185,7 @@ public:
             }
             return true;
         }
-        const uint32_t insn = owner_.bus_.read_code32(pc);
+        const uint32_t insn = m->bus_.read_code32(pc);
         if (is_privileged_arm_insn(insn)) {
             ir.BranchWritePC(ir.Imm32(pc));
             ir.CallSupervisor(ir.Imm32(kPrivTrapSvc));
@@ -173,57 +195,93 @@ public:
         return true;
     }
 
-    std::uint8_t MemoryRead8(Dynarmic::A32::VAddr vaddr) override { ++owner_.cb_reads_; return owner_.bus_.read8(vaddr); }
-    std::uint16_t MemoryRead16(Dynarmic::A32::VAddr vaddr) override { ++owner_.cb_reads_; return owner_.bus_.read16(vaddr); }
-    std::uint32_t MemoryRead32(Dynarmic::A32::VAddr vaddr) override { ++owner_.cb_reads_; return owner_.bus_.read32(vaddr); }
-    std::uint64_t MemoryRead64(Dynarmic::A32::VAddr vaddr) override { ++owner_.cb_reads_; return owner_.bus_.read64(vaddr); }
+    std::uint8_t MemoryRead8(Dynarmic::A32::VAddr vaddr) override {
+        auto* m = rt_.active_;
+        ++m->cb_reads_;
+        return m->bus_.read8(vaddr);
+    }
+    std::uint16_t MemoryRead16(Dynarmic::A32::VAddr vaddr) override {
+        auto* m = rt_.active_;
+        ++m->cb_reads_;
+        return m->bus_.read16(vaddr);
+    }
+    std::uint32_t MemoryRead32(Dynarmic::A32::VAddr vaddr) override {
+        auto* m = rt_.active_;
+        ++m->cb_reads_;
+        return m->bus_.read32(vaddr);
+    }
+    std::uint64_t MemoryRead64(Dynarmic::A32::VAddr vaddr) override {
+        auto* m = rt_.active_;
+        ++m->cb_reads_;
+        return m->bus_.read64(vaddr);
+    }
 
-    void MemoryWrite8(Dynarmic::A32::VAddr vaddr, std::uint8_t value) override { ++owner_.cb_writes_; owner_.bus_.write8(vaddr, value); }
-    void MemoryWrite16(Dynarmic::A32::VAddr vaddr, std::uint16_t value) override { ++owner_.cb_writes_; owner_.bus_.write16(vaddr, value); }
-    void MemoryWrite32(Dynarmic::A32::VAddr vaddr, std::uint32_t value) override { ++owner_.cb_writes_; owner_.bus_.write32(vaddr, value); }
-    void MemoryWrite64(Dynarmic::A32::VAddr vaddr, std::uint64_t value) override { ++owner_.cb_writes_; owner_.bus_.write64(vaddr, value); }
+    void MemoryWrite8(Dynarmic::A32::VAddr vaddr, std::uint8_t value) override {
+        auto* m = rt_.active_;
+        ++m->cb_writes_;
+        m->bus_.write8(vaddr, value);
+    }
+    void MemoryWrite16(Dynarmic::A32::VAddr vaddr, std::uint16_t value) override {
+        auto* m = rt_.active_;
+        ++m->cb_writes_;
+        m->bus_.write16(vaddr, value);
+    }
+    void MemoryWrite32(Dynarmic::A32::VAddr vaddr, std::uint32_t value) override {
+        auto* m = rt_.active_;
+        ++m->cb_writes_;
+        m->bus_.write32(vaddr, value);
+    }
+    void MemoryWrite64(Dynarmic::A32::VAddr vaddr, std::uint64_t value) override {
+        auto* m = rt_.active_;
+        ++m->cb_writes_;
+        m->bus_.write64(vaddr, value);
+    }
 
     bool IsReadOnlyMemory(Dynarmic::A32::VAddr vaddr) override {
-        if (vaddr < kInternalRomSize) return owner_.state_.tcm.cp15_itcm_base != 0u;
-        return (vaddr >= 0x10000000u && vaddr <= 0x10FFFFFFu) && owner_.state_.has_decrypted;
+        const auto& st = rt_.active_->state_;
+        if (vaddr < kInternalRomSize) return st.tcm.cp15_itcm_base != 0u;
+        return (vaddr >= 0x10000000u && vaddr <= 0x10FFFFFFu) && st.has_decrypted;
     }
 
     void InterpreterFallback(Dynarmic::A32::VAddr pc, std::size_t) override {
-        ++owner_.interpreter_fallbacks_;
-        owner_.last_exception_pc_ = pc;
-        owner_.last_exception_code_ = -2;
-        owner_.jit_->HaltExecution();
+        auto* m = rt_.active_;
+        ++m->interpreter_fallbacks_;
+        m->last_exception_pc_ = pc;
+        m->last_exception_code_ = -2;
+        rt_.jit_->HaltExecution();
     }
 
     void CallSVC(std::uint32_t swi) override {
+        auto* m = rt_.active_;
+        auto& jit = *rt_.jit_;
         if (swi == kPrivTrapSvc) {
-            const uint32_t pc = owner_.jit_->Regs()[15];
-            const uint32_t insn = owner_.bus_.read_code32(pc);
-            ++owner_.priv_traps_;
-            owner_.handle_priv_insn(pc, insn);
+            const uint32_t pc = jit.Regs()[15];
+            const uint32_t insn = m->bus_.read_code32(pc);
+            ++m->priv_traps_;
+            m->handle_priv_insn(jit, pc, insn);
             return;
         }
         if (swi == kSpeedupTrapSvc) {
-            auto& regs = owner_.jit_->Regs();
+            auto& regs = jit.Regs();
             const uint32_t pc = regs[15];
             const uint32_t addr = regs[0];
-            const uint32_t val = owner_.bus_.read32(addr);
+            const uint32_t val = m->bus_.read32(addr);
             regs[0] = val;
             regs[15] = pc + 2u;  // advance past 16-bit Thumb ldr r0, [r0]
-            const uint32_t v1 = *reinterpret_cast<const uint32_t*>(owner_.state_.mainram.data() + 0x20118u);
-            if (addr == 0x20020114u && val == 0u && v1 == 0u && !(owner_.jit_->Cpsr() & 0x80u)) {
-                if (owner_.state_.elapsed_cycles < owner_.next_event_cycle_) {
-                    owner_.executed_cycles_before_skip_ +=
-                        (owner_.state_.elapsed_cycles - (owner_.next_event_cycle_ - kCyclesPerFrame));
-                    owner_.state_.elapsed_cycles = owner_.next_event_cycle_;
+            const uint32_t v1 = *reinterpret_cast<const uint32_t*>(m->state_.mainram.data() + 0x20118u);
+            if (addr == 0x20020114u && val == 0u && v1 == 0u && !(jit.Cpsr() & 0x80u)) {
+                if (m->state_.elapsed_cycles < m->next_event_cycle_) {
+                    m->executed_cycles_before_skip_ +=
+                        (m->state_.elapsed_cycles - (m->next_event_cycle_ - kCyclesPerFrame));
+                    m->state_.elapsed_cycles = m->next_event_cycle_;
                 }
-                owner_.ticks_remaining_ = 0;
-                ++owner_.speedup_skips_;
-                owner_.jit_->HaltExecution();
+                m->ticks_remaining_ = 0;
+                ++m->speedup_skips_;
+                jit.HaltExecution();
             }
             return;
         }
-        owner_.raise_swi();
+        m->raise_swi(jit);
     }
 
     void ExceptionRaised(Dynarmic::A32::VAddr pc, Dynarmic::A32::Exception ex) override {
@@ -233,31 +291,33 @@ public:
             ex == Dynarmic::A32::Exception::PreloadDataWithIntentToWrite) {
             return;
         }
-        ++owner_.unexpected_exceptions_;
-        owner_.last_exception_pc_ = pc;
-        owner_.last_exception_code_ = code;
-        owner_.jit_->HaltExecution();
+        auto* m = rt_.active_;
+        ++m->unexpected_exceptions_;
+        m->last_exception_pc_ = pc;
+        m->last_exception_code_ = code;
+        rt_.jit_->HaltExecution();
     }
 
     void AddTicks(std::uint64_t ticks) override {
-        owner_.state_.elapsed_cycles += ticks;
-        owner_.ticks_remaining_ -= static_cast<int64_t>(ticks);
+        auto* m = rt_.active_;
+        m->state_.elapsed_cycles += ticks;
+        m->ticks_remaining_ -= static_cast<int64_t>(ticks);
     }
 
     std::uint64_t GetTicksRemaining() override {
-        return owner_.ticks_remaining_ > 0 ? static_cast<uint64_t>(owner_.ticks_remaining_) : 0ULL;
+        auto* m = rt_.active_;
+        return m->ticks_remaining_ > 0 ? static_cast<uint64_t>(m->ticks_remaining_) : 0ULL;
     }
 
 private:
-    Pgm2Machine& owner_;
+    Pgm2JitRuntime& rt_;
 };
 
-Pgm2Machine::Pgm2Machine(std::shared_ptr<RomSet> roms)
+Pgm2JitRuntime::Pgm2JitRuntime(std::shared_ptr<RomSet> roms)
     : roms_(std::move(roms)),
-      bus_(*roms_, state_),
-      cp15_(std::make_shared<Arm946CP15>(state_.tcm)),
+      cp15_(std::make_shared<Arm946CP15>()),
       cb_(std::make_unique<Callbacks>(*this)),
-      page_table_(std::make_unique<std::array<std::uint8_t*, Dynarmic::A32::UserConfig::NUM_PAGE_TABLE_ENTRIES>>()) {
+      page_table_(std::make_unique<PageTableArray>()) {
     page_table_->fill(nullptr);
 
     Dynarmic::A32::UserConfig cfg{};
@@ -265,7 +325,7 @@ Pgm2Machine::Pgm2Machine(std::shared_ptr<RomSet> roms)
     cfg.arch_version = Dynarmic::A32::ArchVersion::v5TE;
     cfg.coprocessors[15] = cp15_;
     cfg.page_table = page_table_.get();
-    cfg.absolute_offset_page_table = false;
+    cfg.absolute_offset_page_table = true;
     cfg.detect_misaligned_access_via_page_table = 16 | 32 | 64;
     cfg.only_detect_misalignment_via_page_table_on_page_boundary = false;
     cfg.always_little_endian = true;
@@ -273,46 +333,219 @@ Pgm2Machine::Pgm2Machine(std::shared_ptr<RomSet> roms)
 
     jit_ = std::make_unique<Dynarmic::A32::Jit>(cfg);
 
+    cp15_->set_invalidate_callback([this]() {
+        if (active_) {
+            active_->need_cache_clear_ = true;
+        }
+        if (jit_->IsExecuting()) {
+            jit_->HaltExecution();
+        }
+    });
+}
+
+Pgm2JitRuntime::~Pgm2JitRuntime() = default;
+
+void Pgm2JitRuntime::unbind_if(const Pgm2Machine* machine) {
+    if (active_ == machine) {
+        active_ = nullptr;
+    }
+    if (bound_machine_ == machine) {
+        bound_machine_ = nullptr;
+    }
+    if (pt_mutable_owner_ == machine) {
+        auto& pt = *page_table_;
+        clear_page_range(pt, 0x02000000u, kDefaultSramSize);
+        clear_page_range(pt, 0x20000000u, kMainRamSize);
+        clear_page_range(pt, 0x30000000u, kSpVramSize);
+        clear_page_range(pt, 0x30020000u, kBgVramSize);
+        clear_page_range(pt, 0x30040000u, kFgVramSize);
+        clear_page_range(pt, 0x30060000u, kSpPaletteSize);
+        clear_page_range(pt, 0x30080000u, kBgPaletteSize);
+        pt_mutable_owner_ = nullptr;
+    }
+}
+
+void Pgm2JitRuntime::sync_page_table_for(Pgm2Machine& machine) {
+    auto& pt = *page_table_;
+    auto& st = machine.state_;
+    const bool tcm_active = (st.tcm.cp15_itcm_size != 0u) || (st.tcm.cp15_dtcm_size != 0u);
+
+    if (tcm_active) {
+        if (pt_rom_mapped_) {
+            clear_page_range(pt, 0x10000000u, kMainRomSize);
+            pt_rom_mapped_ = false;
+        }
+        if (pt_mutable_owner_ != nullptr) {
+            clear_page_range(pt, 0x02000000u, kDefaultSramSize);
+            clear_page_range(pt, 0x20000000u, kMainRamSize);
+            clear_page_range(pt, 0x30000000u, kSpVramSize);
+            clear_page_range(pt, 0x30020000u, kBgVramSize);
+            clear_page_range(pt, 0x30040000u, kFgVramSize);
+            clear_page_range(pt, 0x30060000u, kSpPaletteSize);
+            clear_page_range(pt, 0x30080000u, kBgPaletteSize);
+            pt_mutable_owner_ = nullptr;
+        }
+        return;
+    }
+
+    // 16 MB decrypted main ROM (4,096 pages) is immutable and shared across all machines.
+    if (st.has_decrypted && !pt_rom_mapped_) {
+        map_abs_range(pt, 0x10000000u, roms_->mainrom_decrypted.data(), kMainRomSize);
+        pt_rom_mapped_ = true;
+    } else if (!st.has_decrypted && pt_rom_mapped_) {
+        clear_page_range(pt, 0x10000000u, kMainRomSize);
+        pt_rom_mapped_ = false;
+    }
+
+    // Only rewrite the 160 mutable pages (~1.28 KB) when switching to a different machine.
+    if (pt_mutable_owner_ != &machine) {
+        map_abs_range(pt, 0x02000000u, st.sram.data(), kDefaultSramSize);
+        map_abs_range(pt, 0x20000000u, st.mainram.data(), kMainRamSize);
+        if (jit_has_mainram_code_) {
+            for (uint32_t p = 0; p < jit_mainram_code_pages_.size(); ++p) {
+                if (jit_mainram_code_pages_[p]) {
+                    pt[(0x20000000u >> 12) + p] = nullptr;
+                }
+            }
+        }
+        map_abs_range(pt, 0x30000000u, st.sp_videoram.data(), kSpVramSize);
+        map_abs_range(pt, 0x30020000u, st.bg_videoram.data(), kBgVramSize);
+        map_abs_range(pt, 0x30040000u, st.fg_videoram.data(), kFgVramSize);
+        map_abs_range(pt, 0x30060000u, st.sp_palette.data(), kSpPaletteSize);
+        map_abs_range(pt, 0x30080000u, st.bg_palette.data(), kBgPaletteSize);
+        pt_mutable_owner_ = &machine;
+    }
+}
+
+void Pgm2JitRuntime::clear_cache_and_remapping(Pgm2Machine& machine) {
+    auto& st = machine.state_;
+    const bool tcm_active = (st.tcm.cp15_itcm_size != 0u) || (st.tcm.cp15_dtcm_size != 0u);
+    jit_mainram_code_pages_.fill(false);
+    jit_has_mainram_code_ = false;
+    pt_mutable_owner_ = nullptr;
+    sync_page_table_for(machine);
+    jit_->ClearCache();
+    jit_initialized_ = true;
+    jit_has_decrypted_ = st.has_decrypted;
+    jit_tcm_active_ = tcm_active;
+    jit_itcm_base_ = st.tcm.cp15_itcm_base;
+    jit_itcm_end_ = st.tcm.cp15_itcm_end;
+}
+
+void Pgm2JitRuntime::invalidate_code_range(uint32_t addr, uint32_t len) {
+    auto* m = active_;
+    if (!m) return;
+    if (addr >= m->state_.tcm.cp15_itcm_base && addr <= m->state_.tcm.cp15_itcm_end) {
+        ++m->range_invalidates_;
+        jit_->InvalidateCacheRange(addr, len);
+    } else if (addr >= 0x20000000u && addr <= 0x2007FFFFu) {
+        if (jit_mainram_code_pages_[(addr - 0x20000000u) >> 12]) {
+            ++m->range_invalidates_;
+            jit_->InvalidateCacheRange(addr, len);
+        }
+    }
+}
+
+void Pgm2JitRuntime::bind(Pgm2Machine& machine) {
+    const bool same_binding =
+        (bound_machine_ == &machine) &&
+        (machine.last_runtime_ == this) &&
+        !machine.state_dirty_;
+
+    active_ = &machine;
+    machine.active_runtime_ = this;
+    machine.last_runtime_ = this;
+
+    if (same_binding) {
+        return;
+    }
+
+    auto& st = machine.state_;
+    const bool tcm_active = (st.tcm.cp15_itcm_size != 0u) || (st.tcm.cp15_dtcm_size != 0u);
+    cp15_->bind(st.tcm);
+
+    if (!jit_initialized_) {
+        jit_initialized_ = true;
+        jit_has_decrypted_ = st.has_decrypted;
+        jit_tcm_active_ = tcm_active;
+        jit_itcm_base_ = st.tcm.cp15_itcm_base;
+        jit_itcm_end_ = st.tcm.cp15_itcm_end;
+        sync_page_table_for(machine);
+    } else {
+        const bool mode_changed =
+            (jit_has_decrypted_ != st.has_decrypted) ||
+            (jit_tcm_active_ != tcm_active) ||
+            (tcm_active && (jit_itcm_base_ != st.tcm.cp15_itcm_base || jit_itcm_end_ != st.tcm.cp15_itcm_end));
+
+        if (mode_changed) {
+            clear_cache_and_remapping(machine);
+        } else {
+            if (jit_has_mainram_code_) {
+                for (uint32_t p = 0; p < jit_mainram_code_pages_.size(); ++p) {
+                    if (jit_mainram_code_pages_[p]) {
+                        jit_->InvalidateCacheRange(0x20000000u + (p << 12), 4096u);
+                    }
+                }
+                jit_mainram_code_pages_.fill(false);
+                jit_has_mainram_code_ = false;
+                // Force remapping of previously unmapped mainram code pages
+                pt_mutable_owner_ = nullptr;
+            }
+            sync_page_table_for(machine);
+        }
+    }
+
+    machine.sync_jit_from_state(*jit_);
+    bound_machine_ = &machine;
+    machine.state_dirty_ = false;
+}
+
+void Pgm2JitRuntime::unbind_active() {
+    if (active_) {
+        active_->active_runtime_ = nullptr;
+        active_ = nullptr;
+    }
+}
+
+Pgm2Machine::Pgm2Machine(std::shared_ptr<RomSet> roms, bool create_own_runtime)
+    : roms_(std::move(roms)),
+      bus_(*roms_, state_),
+      owned_runtime_(create_own_runtime ? std::make_unique<Pgm2JitRuntime>(roms_) : nullptr) {
     bus_.aic().set_irq_callback([this](bool asserted) {
         state_.cpu.irq_line = asserted;
-        if (asserted && jit_->IsExecuting() && !(jit_->Cpsr() & 0x80u)) {
-            jit_->HaltExecution();
+        if (asserted && active_runtime_) {
+            auto& jit = *active_runtime_->jit_;
+            if (jit.IsExecuting() && !(jit.Cpsr() & 0x80u)) {
+                jit.HaltExecution();
+            }
         }
     });
 
     bus_.set_decrypt_hook([this]() {
         need_cache_clear_ = true;
-        if (jit_->IsExecuting()) {
-            jit_->HaltExecution();
+        if (active_runtime_ && active_runtime_->jit_->IsExecuting()) {
+            active_runtime_->jit_->HaltExecution();
         }
     });
 
     bus_.set_code_write_hook([this](uint32_t addr, uint32_t len) {
-        if (addr >= state_.tcm.cp15_itcm_base && addr <= state_.tcm.cp15_itcm_end) {
-            ++range_invalidates_;
-            jit_->InvalidateCacheRange(addr, len);
-        } else if (addr >= 0x20000000u && addr <= 0x2007FFFFu) {
-            if (mainram_code_pages_[(addr - 0x20000000u) >> 12]) {
-                ++range_invalidates_;
-                jit_->InvalidateCacheRange(addr, len);
-            }
+        if (active_runtime_) {
+            active_runtime_->invalidate_code_range(addr, len);
         }
     });
 
     bus_.set_poll_write_hook(nullptr);
     bus_.set_speedup_hook(nullptr);
 
-    cp15_->set_invalidate_callback([this]() {
-        need_cache_clear_ = true;
-        if (jit_->IsExecuting()) {
-            jit_->HaltExecution();
-        }
-    });
-
     reset();
 }
 
-Pgm2Machine::~Pgm2Machine() = default;
+Pgm2Machine::~Pgm2Machine() {
+    if (last_runtime_) {
+        last_runtime_->unbind_if(this);
+        last_runtime_ = nullptr;
+    }
+}
 
 int Pgm2Machine::mode_to_bank(uint32_t mode) {
     switch (mode & 0x1Fu) {
@@ -325,61 +558,14 @@ int Pgm2Machine::mode_to_bank(uint32_t mode) {
     }
 }
 
-void Pgm2Machine::sync_state_from_jit() {
-    state_.cpu.regs = jit_->Regs();
-    state_.cpu.cpsr = jit_->Cpsr();
+void Pgm2Machine::sync_state_from_jit(Dynarmic::A32::Jit& jit) {
+    state_.cpu.regs = jit.Regs();
+    state_.cpu.cpsr = jit.Cpsr();
 }
 
-void Pgm2Machine::rebuild_page_table() {
-    auto& pt = *page_table_;
-    auto map_range = [&](uint32_t base, uint8_t* ptr, uint32_t size) {
-        const uint32_t pages = size >> 12;
-        const uint32_t first = base >> 12;
-        for (uint32_t i = 0; i < pages; ++i) {
-            pt[first + i] = ptr + (i << 12);
-        }
-    };
-
-    // Only map regions when not shadowed by ITCM/DTCM; keep 0x20020 unmapped so orleg2_speedup fires.
-    // Keep ROM pages unmapped? No, only map ROM after decrypt (game never writes to 0x10000000+).
-    auto clear_range = [&](uint32_t base, uint32_t size) {
-        const uint32_t pages = size >> 12;
-        const uint32_t first = base >> 12;
-        for (uint32_t i = 0; i < pages; ++i) {
-            pt[first + i] = nullptr;
-        }
-    };
-
-    clear_range(0x00000000u, kInternalRomSize);
-    clear_range(0x02000000u, kDefaultSramSize);
-    clear_range(0x10000000u, kMainRomSize);
-    clear_range(0x20000000u, kMainRamSize);
-    clear_range(0x30000000u, 0x000C0000u);
-
-    const bool tcm_active = (state_.tcm.cp15_itcm_size != 0u) || (state_.tcm.cp15_dtcm_size != 0u);
-    if (!tcm_active) {
-        map_range(0x02000000u, state_.sram.data(), kDefaultSramSize);
-        if (state_.has_decrypted) {
-            map_range(0x10000000u, roms_->mainrom_decrypted.data(), kMainRomSize);
-        }
-        map_range(0x20000000u, state_.mainram.data(), kMainRamSize);
-        // Map mainram pages with active JIT code as nullptr only if needed.
-        for (uint32_t p = 0; p < mainram_code_pages_.size(); ++p) {
-            if (mainram_code_pages_[p]) {
-                pt[(0x20000000u >> 12) + p] = nullptr;
-            }
-        }
-        map_range(0x30000000u, state_.sp_videoram.data(), kSpVramSize);
-        map_range(0x30020000u, state_.bg_videoram.data(), kBgVramSize);
-        map_range(0x30040000u, state_.fg_videoram.data(), kFgVramSize);
-        map_range(0x30060000u, state_.sp_palette.data(), kSpPaletteSize);
-        map_range(0x30080000u, state_.bg_palette.data(), kBgPaletteSize);
-    }
-}
-
-void Pgm2Machine::sync_jit_from_state() {
-    jit_->Regs() = state_.cpu.regs;
-    jit_->SetCpsr(state_.cpu.cpsr);
+void Pgm2Machine::sync_jit_from_state(Dynarmic::A32::Jit& jit) {
+    jit.Regs() = state_.cpu.regs;
+    jit.SetCpsr(state_.cpu.cpsr);
 }
 
 void Pgm2Machine::switch_mode(uint32_t new_mode) {
@@ -412,12 +598,12 @@ void Pgm2Machine::switch_mode(uint32_t new_mode) {
 
 void Pgm2Machine::reset() {
     bus_.reset();
-    cp15_->reset();
+    Arm946CP15::reset_state(state_.tcm);
     state_.cpu = Arm946CpuState{};
     state_.cpu.cpsr = 0x000000D3u;  // SVC, IRQ/FIQ disabled, ARM
-    mainram_code_pages_.fill(false);
     zero_poll_streak_ = 0;
     need_cache_clear_ = false;
+    state_dirty_ = true;
     unexpected_exceptions_ = 0;
     interpreter_fallbacks_ = 0;
     priv_traps_ = 0;
@@ -431,53 +617,26 @@ void Pgm2Machine::reset() {
     last_exception_pc_ = 0;
     last_exception_code_ = -1;
 
-    rebuild_page_table();
-    jit_->ClearCache();
-    jit_->Reset();
-    sync_jit_from_state();
+    if (owned_runtime_) {
+        owned_runtime_->jit_->Reset();
+        owned_runtime_->clear_cache_and_remapping(*this);
+        owned_runtime_->bound_machine_ = nullptr;
+    }
 }
 
 void Pgm2Machine::save_snapshot(Pgm2MachineState& out) const {
-    auto* self = const_cast<Pgm2Machine*>(this);
-    self->sync_state_from_jit();
     std::memcpy(&out, &state_, sizeof(Pgm2MachineState));
 }
 
 void Pgm2Machine::load_snapshot(const Pgm2MachineState& snap) {
-    const uint32_t old_itcm_base = state_.tcm.cp15_itcm_base;
-    const uint32_t old_itcm_end = state_.tcm.cp15_itcm_end;
-    const uint32_t old_itcm_size = state_.tcm.cp15_itcm_size;
-    const uint32_t old_dtcm_base = state_.tcm.cp15_dtcm_base;
-    const uint32_t old_dtcm_end = state_.tcm.cp15_dtcm_end;
-    const uint32_t old_dtcm_size = state_.tcm.cp15_dtcm_size;
-    const bool old_dec = state_.has_decrypted;
-
     std::memcpy(&state_, &snap, sizeof(Pgm2MachineState));
-    sync_jit_from_state();
     zero_poll_streak_ = 0;
     need_cache_clear_ = false;
-
-    if (old_itcm_base != state_.tcm.cp15_itcm_base ||
-        old_itcm_end != state_.tcm.cp15_itcm_end ||
-        old_itcm_size != state_.tcm.cp15_itcm_size ||
-        old_dtcm_base != state_.tcm.cp15_dtcm_base ||
-        old_dtcm_end != state_.tcm.cp15_dtcm_end ||
-        old_dtcm_size != state_.tcm.cp15_dtcm_size ||
-        old_dec != state_.has_decrypted) {
-        mainram_code_pages_.fill(false);
-        rebuild_page_table();
-        jit_->ClearCache();
-    } else {
-        for (uint32_t p = 0; p < mainram_code_pages_.size(); ++p) {
-            if (mainram_code_pages_[p]) {
-                jit_->InvalidateCacheRange(0x20000000u + (p << 12), 4096u);
-            }
-        }
-    }
+    state_dirty_ = true;
 }
 
-void Pgm2Machine::deliver_irq_if_pending() {
-    sync_state_from_jit();
+void Pgm2Machine::deliver_irq_if_pending(Dynarmic::A32::Jit& jit) {
+    sync_state_from_jit(jit);
     if (!state_.cpu.irq_line || (state_.cpu.cpsr & 0x80u) != 0u) {
         return;
     }
@@ -495,11 +654,11 @@ void Pgm2Machine::deliver_irq_if_pending() {
     ++state_.cpu.irq_count;
     zero_poll_streak_ = 0;
 
-    sync_jit_from_state();
+    sync_jit_from_state(jit);
 }
 
-void Pgm2Machine::raise_swi() {
-    sync_state_from_jit();
+void Pgm2Machine::raise_swi(Dynarmic::A32::Jit& jit) {
+    sync_state_from_jit(jit);
     const uint32_t old_cpsr = state_.cpu.cpsr;
     const uint32_t ret_addr = state_.cpu.regs[15];  // Dynarmic advances PC past SVC before CallSVC
     const uint32_t vec_base = (state_.tcm.cp15_control & (1u << 13)) ? 0xFFFF0000u : 0x00000000u;
@@ -511,15 +670,15 @@ void Pgm2Machine::raise_swi() {
     state_.cpu.cpsr &= ~0x20u;
     state_.cpu.regs[15] = vec_base + 0x08u;
 
-    sync_jit_from_state();
+    sync_jit_from_state(jit);
 }
 
-void Pgm2Machine::handle_priv_insn(uint32_t pc, uint32_t insn) {
-    sync_state_from_jit();
+void Pgm2Machine::handle_priv_insn(Dynarmic::A32::Jit& jit, uint32_t pc, uint32_t insn) {
+    sync_state_from_jit(jit);
     const uint32_t cond = (insn >> 28) & 0xFu;
     if (!arm_cond_passed(state_.cpu.cpsr, cond)) {
         state_.cpu.regs[15] = pc + 4u;
-        sync_jit_from_state();
+        sync_jit_from_state(jit);
         return;
     }
 
@@ -559,9 +718,9 @@ void Pgm2Machine::handle_priv_insn(uint32_t pc, uint32_t insn) {
             state_.cpu.cpsr = (next_cpsr & ~0x1Fu) | (state_.cpu.cpsr & 0x1Fu);
         }
         state_.cpu.regs[15] = pc + 4u;
-        sync_jit_from_state();
+        sync_jit_from_state(jit);
         if (state_.cpu.irq_line && !(state_.cpu.cpsr & 0x80u)) {
-            jit_->HaltExecution();
+            jit.HaltExecution();
         }
         return;
     }
@@ -573,7 +732,7 @@ void Pgm2Machine::handle_priv_insn(uint32_t pc, uint32_t insn) {
             state_.cpu.regs[rd] = (cur_bank != 0) ? state_.cpu.spsr_bank[cur_bank] : state_.cpu.cpsr;
         }
         state_.cpu.regs[15] = pc + 4u;
-        sync_jit_from_state();
+        sync_jit_from_state(jit);
         return;
     }
 
@@ -650,9 +809,9 @@ void Pgm2Machine::handle_priv_insn(uint32_t pc, uint32_t insn) {
             state_.cpu.regs[15] = pc + 4u;
         }
 
-        sync_jit_from_state();
+        sync_jit_from_state(jit);
         if (state_.cpu.irq_line && !(state_.cpu.cpsr & 0x80u)) {
-            jit_->HaltExecution();
+            jit.HaltExecution();
         }
         return;
     }
@@ -691,9 +850,9 @@ void Pgm2Machine::handle_priv_insn(uint32_t pc, uint32_t insn) {
             state_.cpu.cpsr = spsr;
         }
         state_.cpu.regs[15] = (state_.cpu.cpsr & 0x20u) ? (res & ~1u) : (res & ~3u);
-        sync_jit_from_state();
+        sync_jit_from_state(jit);
         if (state_.cpu.irq_line && !(state_.cpu.cpsr & 0x80u)) {
-            jit_->HaltExecution();
+            jit.HaltExecution();
         }
         return;
     }
@@ -702,10 +861,11 @@ void Pgm2Machine::handle_priv_insn(uint32_t pc, uint32_t insn) {
     ++unexpected_exceptions_;
     last_exception_pc_ = pc;
     last_exception_code_ = -3;
-    jit_->HaltExecution();
+    jit.HaltExecution();
 }
 
-void Pgm2Machine::run_until(uint64_t target_cycle) {
+void Pgm2Machine::run_until(Pgm2JitRuntime& runtime, uint64_t target_cycle) {
+    auto& jit = *runtime.jit_;
     next_event_cycle_ = target_cycle;
     int safety_iters = 0;
 
@@ -715,30 +875,30 @@ void Pgm2Machine::run_until(uint64_t target_cycle) {
         if (need_cache_clear_) {
             need_cache_clear_ = false;
             ++cache_clears_;
-            rebuild_page_table();
-            jit_->ClearCache();
+            runtime.clear_cache_and_remapping(*this);
         }
 
-        deliver_irq_if_pending();
+        deliver_irq_if_pending(jit);
 
         const uint64_t rem = target_cycle - state_.elapsed_cycles;
         ticks_remaining_ = static_cast<int64_t>(rem);
-        jit_->ClearHalt();
+        jit.ClearHalt();
         ++jit_runs_;
-        jit_->Run();
+        jit.Run();
 
         if (++safety_iters > 200000) {
             // Guard against zero-tick infinite halt loops during bring-up
             ++unexpected_exceptions_;
-            last_exception_pc_ = pc();
+            last_exception_pc_ = jit.Regs()[15];
             last_exception_code_ = -4;
             break;
         }
     }
-    sync_state_from_jit();
+    sync_state_from_jit(jit);
 }
 
-void Pgm2Machine::step_frame() {
+void Pgm2Machine::step_frame(Pgm2JitRuntime& runtime) {
+    runtime.bind(*this);
     const uint64_t frame_end = state_.elapsed_cycles + kCyclesPerFrame;
     zero_poll_streak_ = 0;
 
@@ -750,7 +910,7 @@ void Pgm2Machine::step_frame() {
         if (state_.mcu_timer_active && state_.mcu_timer_target_cycle < next_ev) {
             next_ev = std::max<uint64_t>(state_.mcu_timer_target_cycle, state_.elapsed_cycles + 1u);
         }
-        run_until(next_ev);
+        run_until(runtime, next_ev);
         bus_.check_mcu_timer();
     }
 
@@ -758,15 +918,30 @@ void Pgm2Machine::step_frame() {
         ++state_.cpu.vblank_count;
         bus_.aic().set_irq(12, true);
     }
+    runtime.unbind_active();
 }
 
-void Pgm2Machine::step_frames(int count) {
+void Pgm2Machine::step_frames(int count, Pgm2JitRuntime& runtime) {
     for (int i = 0; i < count; ++i) {
-        step_frame();
+        step_frame(runtime);
         if (unexpected_exceptions_ != 0 || interpreter_fallbacks_ != 0) {
             break;
         }
     }
+}
+
+void Pgm2Machine::step_frame() {
+    if (!owned_runtime_) {
+        throw std::logic_error("Pgm2Machine created without owned runtime; pass a Pgm2JitRuntime to step_frame()");
+    }
+    step_frame(*owned_runtime_);
+}
+
+void Pgm2Machine::step_frames(int count) {
+    if (!owned_runtime_) {
+        throw std::logic_error("Pgm2Machine created without owned runtime; pass a Pgm2JitRuntime to step_frames()");
+    }
+    step_frames(count, *owned_runtime_);
 }
 
 }  // namespace pgm2

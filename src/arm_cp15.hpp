@@ -34,9 +34,13 @@ class Arm946CP15 final : public Dynarmic::A32::Coprocessor {
 public:
     using InvalidateCallback = std::function<void()>;
 
+    Arm946CP15() = default;
     explicit Arm946CP15(Arm946TcmState& state);
 
+    void bind(Arm946TcmState& state) { s_ = &state; }
     void set_invalidate_callback(InvalidateCallback cb) { invalidate_cb_ = std::move(cb); }
+    static void reset_state(Arm946TcmState& state);
+    static void refresh_tcm(Arm946TcmState& state);
     void reset();
     void refresh_tcm();
 
@@ -90,15 +94,18 @@ private:
     static std::uint64_t write_itcm_cb(void* arg, std::uint32_t value, std::uint32_t);
     static std::uint64_t write_cache_cb(void* arg, std::uint32_t value, std::uint32_t);
     static std::uint64_t write_noop_cb(void*, std::uint32_t, std::uint32_t);
+    static std::uint64_t read_control_cb(void* arg, std::uint32_t, std::uint32_t);
+    static std::uint64_t read_dtcm_cb(void* arg, std::uint32_t, std::uint32_t);
+    static std::uint64_t read_itcm_cb(void* arg, std::uint32_t, std::uint32_t);
     static std::uint64_t read_zero_cb(void*, std::uint32_t, std::uint32_t);
 
-    void refresh_dtcm();
-    void refresh_itcm();
+    static void refresh_dtcm(Arm946TcmState& state);
+    static void refresh_itcm(Arm946TcmState& state);
 
-    Arm946TcmState& s_;
+    Arm946TcmState* s_ = nullptr;
     InvalidateCallback invalidate_cb_;
 
-    // Constant read-only backing words for MCR/MRC pointer fast-paths
+    // Constant read-only backing words for MRC pointer fast-paths (immutable across all envs)
     uint32_t chip_id_ = 0x41059461u;
     uint32_t cache_id_ = 0x0F0D2112u;
     uint32_t tcm_size_ = (6u << 6) | (5u << 18);

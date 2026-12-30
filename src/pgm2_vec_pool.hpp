@@ -14,12 +14,13 @@
 #include <vector>
 
 #include "orleg2_bridge.hpp"
+#include "pgm2_machine.hpp"
 #include "rom_loader.hpp"
 
 namespace pgm2 {
 
 // Persistent hybrid spin-then-park thread pool owning N Orleg2Bridge instances
-// sharing one RomSet and SnapshotCache.
+// sharing one RomSet, one SnapshotCache, and one Pgm2JitRuntime per worker thread.
 class Pgm2VecPool {
 public:
     Pgm2VecPool(std::shared_ptr<RomSet> roms, const std::string& state_dir, int num_envs, int num_threads);
@@ -65,12 +66,14 @@ public:
     const Orleg2Bridge& env(int idx) const;
 
 private:
-    void run_parallel(int task_count, const std::function<void(int)>& fn);
+    void run_parallel(int task_count, const std::function<void(int task_idx, int thread_idx)>& fn);
     void worker_loop(int worker_id);
     void check_idx(int env_idx) const;
 
     std::shared_ptr<RomSet> roms_;
     std::shared_ptr<SnapshotCache> cache_;
+    // Declared before envs_ so envs_ are destroyed (and cleanly unbound) before runtimes_.
+    std::vector<std::unique_ptr<Pgm2JitRuntime>> runtimes_;
     std::vector<std::unique_ptr<Orleg2Bridge>> envs_;
     int num_threads_ = 1;
 
@@ -85,7 +88,7 @@ private:
     alignas(64) std::atomic<bool> stop_{false};
 
     int current_task_count_ = 0;
-    const std::function<void(int)>* current_fn_ = nullptr;
+    const std::function<void(int, int)>* current_fn_ = nullptr;
     std::mutex err_mu_;
     std::exception_ptr first_error_;
 };

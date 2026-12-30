@@ -4,9 +4,9 @@ Headless C++20 emulator library, C API, and Python `ctypes` bindings for IGS PGM
 
 ## What You Get
 
-- **Dynarmic A32 JIT execution**: Runs the ARM946E-S (ARMv5TE + Thumb) CPU via `dynarmic` with page-table fastmem and a `PreCodeReadHook` privileged-instruction trap layer (`MSR`/`MRS`/`LDM^`/`STM^`/`SUBS PC`).
+- **Dynarmic A32 JIT execution**: Runs the ARM946E-S (ARMv5TE + Thumb) CPU via `dynarmic` with an absolute-offset page table and a `PreCodeReadHook` privileged-instruction trap layer (`MSR`/`MRS`/`LDM^`/`STM^`/`SUBS PC`).
 - **O(1) snapshot resets**: All mutable machine state (`Pgm2MachineState`, ~0.68 MB) is trivially copyable for sub-millisecond `memcpy` resets, with import support for MAME 0.264 `.sta` savestates and compact `.pgm2snap` snapshots.
-- **RL bridge & GIL-free vectorized pool**: Includes `Orleg2Bridge` (568-byte structured RAM observation packer, discrete combat/macro action runner, raw button stepping) and `Pgm2VecPool` (persistent C++ thread pool executing N environments in parallel).
+- **RL bridge & GIL-free vectorized pool**: Includes `Orleg2Bridge` (568-byte structured RAM observation packer, discrete combat/macro action runner, raw button stepping) and `Pgm2VecPool` (persistent C++ thread pool where each worker thread shares one `Pgm2JitRuntime` across many environments via 160-page zero-copy switching).
 - **On-demand 2D software rasterizer**: Renders `448x224` BGRA32 frames or `4x4` pooled `3x56x112` RGB tensors only when vision is enabled; pure-RAM stepping skips rendering completely.
 - **Zero-dependency Python bindings**: `python/libpgm2` wraps `libpgm2_capi.so` with `ctypes` and `numpy`.
 

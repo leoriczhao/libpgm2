@@ -20,6 +20,7 @@
 #include "arm_priv_filter.hpp"
 #include "igs036_crypt.hpp"
 #include "pgm2_bus.hpp"
+#include "pgm2_machine.hpp"
 #include "rom_loader.hpp"
 
 namespace {
@@ -250,6 +251,63 @@ bool check3_dynarmic_jit() {
     return true;
 }
 
+bool check4_shared_jit_runtime() {
+    // Verify two Pgm2Machine instances sharing one Pgm2JitRuntime (absolute-offset page table)
+    // keep completely isolated MainRAM & registers with zero cross-talk.
+    auto roms = std::make_shared<pgm2::RomSet>();
+    pgm2::Pgm2JitRuntime rt(roms);
+    pgm2::Pgm2Machine m1(roms, /*create_own_runtime=*/false);
+    pgm2::Pgm2Machine m2(roms, /*create_own_runtime=*/false);
+
+    // Program in MainRAM: load [0x20000100], add constant (1 vs 7), store back, loop forever.
+    // m1 increments [0x20000100] by 1; m2 increments [0x20000100] by 7.
+    auto load_prog = [](pgm2::Pgm2Machine& m, uint32_t inc, uint32_t init_val) {
+        auto& bus = m.bus();
+        bus.write32(0x20000100u, init_val);
+        // 0x20000000: LDR r0, [pc, #0x10] -> 0x20000018 (=0x20000100)
+        // 0x20000004: LDR r1, [r0]
+        // 0x20000008: ADD r1, r1, #inc
+        // 0x2000000C: STR r1, [r0]
+        // 0x20000010: B   0x20000010 (spin until frame end)
+        bus.write32(0x20000000u, 0xE59F0010u);
+        bus.write32(0x20000004u, 0xE5901000u);
+        bus.write32(0x20000008u, 0xE2811000u | (inc & 0xFFu));
+        bus.write32(0x2000000Cu, 0xE5801000u);
+        bus.write32(0x20000010u, 0xEAFFFFFEu);
+        bus.write32(0x20000018u, 0x20000100u);
+
+        pgm2::Pgm2MachineState snap{};
+        m.save_snapshot(snap);
+        snap.cpu.regs[15] = 0x20000000u;
+        snap.cpu.cpsr = 0x000000D3u;  // SVC, IRQ/FIQ disabled
+        m.load_snapshot(snap);
+    };
+
+    load_prog(m1, 1u, 100u);
+    load_prog(m2, 7u, 500u);
+
+    m1.step_frame(rt);
+    m2.step_frame(rt);
+    m1.step_frame(rt);
+
+    const uint32_t v1 = m1.bus().read32(0x20000100u);
+    const uint32_t v2 = m2.bus().read32(0x20000100u);
+    const bool ok =
+        m1.unexpected_exceptions() == 0 &&
+        m2.unexpected_exceptions() == 0 &&
+        v1 == 101u &&
+        v2 == 507u &&
+        m1.pc() == 0x20000010u &&
+        m2.pc() == 0x20000010u;
+
+    if (!ok) {
+        std::cerr << "[Check 4] FAIL: v1=" << v1 << " (exp 101), v2=" << v2 << " (exp 507)\n";
+        return false;
+    }
+    std::cout << "[Check 4] PASS (Pgm2JitRuntime shared across multiple machines, 0 cross-talk)\n";
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -257,5 +315,6 @@ int main() {
     ok &= check1_igs036_synthetic();
     ok &= check2_aic();
     ok &= check3_dynarmic_jit();
+    ok &= check4_shared_jit_runtime();
     return ok ? 0 : 1;
 }

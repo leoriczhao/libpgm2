@@ -33,9 +33,16 @@ Pgm2VecPool::Pgm2VecPool(
     }
     num_threads_ = std::max(1, std::min(num_threads, num_envs));
 
+    // One Dynarmic JIT + page table per worker thread (thread 0 = caller thread).
+    runtimes_.reserve(static_cast<std::size_t>(num_threads_));
+    for (int t = 0; t < num_threads_; ++t) {
+        runtimes_.push_back(std::make_unique<Pgm2JitRuntime>(roms_));
+    }
+
+    // Environments hold only ~0.68 MB state + bus; no per-env JIT or 8 MB page table.
     envs_.reserve(static_cast<std::size_t>(num_envs));
     for (int i = 0; i < num_envs; ++i) {
-        envs_.push_back(std::make_unique<Orleg2Bridge>(roms_, cache_));
+        envs_.push_back(std::make_unique<Orleg2Bridge>(roms_, cache_, /*create_own_runtime=*/false));
     }
 
     if (num_threads_ > 1) {
@@ -103,19 +110,19 @@ void Pgm2VecPool::worker_loop(int worker_id) {
         }
 
         seen_gen = gen_.load(std::memory_order_acquire);
-        const std::function<void(int)>* fn = current_fn_;
+        const std::function<void(int, int)>* fn = current_fn_;
         const int task_count = current_task_count_;
 
         try {
             if (worker_id < task_count) {
-                (*fn)(worker_id);
+                (*fn)(worker_id, worker_id);
             }
             while (true) {
                 const int idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
                 if (idx >= task_count) {
                     break;
                 }
-                (*fn)(idx);
+                (*fn)(idx, worker_id);
             }
         } catch (...) {
             std::lock_guard<std::mutex> elock(err_mu_);
@@ -128,13 +135,13 @@ void Pgm2VecPool::worker_loop(int worker_id) {
     }
 }
 
-void Pgm2VecPool::run_parallel(int task_count, const std::function<void(int)>& fn) {
+void Pgm2VecPool::run_parallel(int task_count, const std::function<void(int, int)>& fn) {
     if (task_count <= 0) {
         return;
     }
     if (num_threads_ <= 1 || task_count == 1 || workers_.empty()) {
         for (int i = 0; i < task_count; ++i) {
-            fn(i);
+            fn(i, 0);
         }
         return;
     }
@@ -152,13 +159,13 @@ void Pgm2VecPool::run_parallel(int task_count, const std::function<void(int)>& f
     }
 
     try {
-        fn(0);
+        fn(0, 0);
         while (true) {
             const int idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
             if (idx >= task_count) {
                 break;
             }
-            fn(idx);
+            fn(idx, 0);
         }
     } catch (...) {
         std::lock_guard<std::mutex> elock(err_mu_);
@@ -202,12 +209,14 @@ void Pgm2VecPool::load_batch(
     for (const auto& s : slots) {
         cache_->get_or_load(s);
     }
-    run_parallel(n, [&](int i) {
+    run_parallel(n, [&](int i, int tid) {
         auto& env = *envs_[static_cast<std::size_t>(i)];
+        auto* rt = runtimes_[static_cast<std::size_t>(tid)].get();
         env.load_state(
             slots[static_cast<std::size_t>(i)],
             warmups[static_cast<std::size_t>(i)],
-            out_obs_buf + static_cast<std::size_t>(i) * kObsPacketBytes
+            out_obs_buf + static_cast<std::size_t>(i) * kObsPacketBytes,
+            rt
         );
         if (out_vis_buf) {
             env.render_vision_56x112(out_vis_buf + static_cast<std::size_t>(i) * kVisionRgbBytes);
@@ -217,7 +226,7 @@ void Pgm2VecPool::load_batch(
 
 void Pgm2VecPool::load_one(int env_idx, const std::string& slot, int warmup, uint8_t* out_obs) {
     check_idx(env_idx);
-    envs_[static_cast<std::size_t>(env_idx)]->load_state(slot, warmup, out_obs);
+    envs_[static_cast<std::size_t>(env_idx)]->load_state(slot, warmup, out_obs, runtimes_[0].get());
 }
 
 void Pgm2VecPool::save_one(int env_idx, const std::string& slot, bool persist_to_disk, uint8_t* out_obs) {
@@ -232,12 +241,14 @@ void Pgm2VecPool::step_batch(
     uint8_t* out_vis_buf
 ) {
     const int n = num_envs();
-    run_parallel(n, [&](int i) {
+    run_parallel(n, [&](int i, int tid) {
         auto& env = *envs_[static_cast<std::size_t>(i)];
+        auto* rt = runtimes_[static_cast<std::size_t>(tid)].get();
         env.step(
             actions[i],
             repeat_frames,
-            out_obs_buf + static_cast<std::size_t>(i) * kObsPacketBytes
+            out_obs_buf + static_cast<std::size_t>(i) * kObsPacketBytes,
+            rt
         );
         if (out_vis_buf) {
             env.render_vision_56x112(out_vis_buf + static_cast<std::size_t>(i) * kVisionRgbBytes);
@@ -256,13 +267,15 @@ void Pgm2VecPool::step_subset(
     for (int k = 0; k < count; ++k) {
         check_idx(env_indices[k]);
     }
-    run_parallel(count, [&](int k) {
+    run_parallel(count, [&](int k, int tid) {
         const int idx = env_indices[k];
         auto& env = *envs_[static_cast<std::size_t>(idx)];
+        auto* rt = runtimes_[static_cast<std::size_t>(tid)].get();
         env.step(
             actions[k],
             repeat_frames,
-            out_obs_buf + static_cast<std::size_t>(k) * kObsPacketBytes
+            out_obs_buf + static_cast<std::size_t>(k) * kObsPacketBytes,
+            rt
         );
         if (out_vis_buf) {
             env.render_vision_56x112(out_vis_buf + static_cast<std::size_t>(k) * kVisionRgbBytes);
@@ -272,14 +285,14 @@ void Pgm2VecPool::step_subset(
 
 void Pgm2VecPool::step_one(int env_idx, uint8_t action, int repeat_frames, uint8_t* out_obs) {
     check_idx(env_idx);
-    envs_[static_cast<std::size_t>(env_idx)]->step(action, repeat_frames, out_obs);
+    envs_[static_cast<std::size_t>(env_idx)]->step(action, repeat_frames, out_obs, runtimes_[0].get());
 }
 
 void Pgm2VecPool::step_raw_one(
     int env_idx, uint8_t bitmask, int repeat_frames, bool cancel_macro, uint8_t* out_obs
 ) {
     check_idx(env_idx);
-    envs_[static_cast<std::size_t>(env_idx)]->step_raw(bitmask, repeat_frames, cancel_macro, out_obs);
+    envs_[static_cast<std::size_t>(env_idx)]->step_raw(bitmask, repeat_frames, cancel_macro, out_obs, runtimes_[0].get());
 }
 
 void Pgm2VecPool::set_hp_mp_one(int env_idx, int hp, int mp_orbs_plus_1, uint8_t* out_obs) {
